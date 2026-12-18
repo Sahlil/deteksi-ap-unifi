@@ -127,44 +127,221 @@ app.get('/', (req, res) => {
     <head>
       <meta charset="UTF-8" />
       <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-      <title>Cek Access Point</title>
+      <title>Status Koneksi Wi-Fi</title>
+      <link rel="preconnect" href="https://fonts.googleapis.com">
+      <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+      <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
       <style>
-        body { font-family: system-ui, sans-serif; max-width: 480px; margin: 40px auto; padding: 20px; }
-        .card { border: 1px solid #ddd; border-radius: 12px; padding: 20px; box-shadow: 0 2px 8px rgba(0,0,0,0.05); }
-        h2 { margin-top: 0; }
-        .item { margin: 8px 0; }
-        .label { font-weight: bold; color: #555; }
+        :root {
+          --bg: #0a0e14;
+          --panel: #10161f;
+          --border: rgba(255, 255, 255, 0.08);
+          --text: #e7ecf1;
+          --muted: #7c8793;
+          --good: #35d399;
+          --mid: #e8a33d;
+          --bad: #f2554b;
+        }
+
+        * { box-sizing: border-box; }
+
+        html, body {
+          height: 100%;
+        }
+
+        body {
+          margin: 0;
+          font-family: 'IBM Plex Sans', system-ui, sans-serif;
+          color: var(--text);
+          background:
+            radial-gradient(60% 50% at 50% 0%, rgba(53, 211, 153, 0.10), transparent 70%),
+            var(--bg);
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          padding: 24px;
+        }
+
+        .panel {
+          width: 100%;
+          max-width: 400px;
+          background: var(--panel);
+          border: 1px solid var(--border);
+          border-radius: 4px;
+          padding: 32px 28px;
+        }
+
+        .signal {
+          display: flex;
+          align-items: flex-end;
+          justify-content: center;
+          gap: 5px;
+          height: 36px;
+          margin: 0 auto 20px;
+        }
+
+        .signal span {
+          width: 7px;
+          background: var(--border);
+          border-radius: 1px;
+          height: 8px;
+          transform-origin: bottom;
+          transition: height 0.5s cubic-bezier(0.2, 0.8, 0.2, 1), background 0.4s ease;
+        }
+        .signal span:nth-child(1) { height: 10px; }
+        .signal span:nth-child(2) { height: 18px; }
+        .signal span:nth-child(3) { height: 26px; }
+        .signal span:nth-child(4) { height: 34px; }
+
+        .signal.pulse span {
+          animation: pulse 1.4s ease-in-out infinite;
+        }
+        .signal.pulse span:nth-child(2) { animation-delay: 0.15s; }
+        .signal.pulse span:nth-child(3) { animation-delay: 0.3s; }
+        .signal.pulse span:nth-child(4) { animation-delay: 0.45s; }
+
+        @keyframes pulse {
+          0%, 100% { opacity: 0.35; }
+          50% { opacity: 0.9; }
+        }
+
+        h1 {
+          margin: 0 0 4px;
+          font-size: 18px;
+          font-weight: 600;
+          text-align: center;
+          letter-spacing: 0.01em;
+        }
+
+        .subtitle {
+          margin: 0 0 28px;
+          font-size: 13px;
+          color: var(--muted);
+          text-align: center;
+        }
+
+        .rows {
+          border-top: 1px solid var(--border);
+        }
+
+        .row {
+          display: flex;
+          align-items: baseline;
+          justify-content: space-between;
+          gap: 16px;
+          padding: 11px 0;
+          border-bottom: 1px solid var(--border);
+        }
+
+        .row .label {
+          font-size: 13px;
+          color: var(--muted);
+          flex-shrink: 0;
+        }
+
+        .row .value {
+          font-family: 'IBM Plex Mono', monospace;
+          font-size: 13px;
+          text-align: right;
+          word-break: break-word;
+        }
+
+        .row .value.good { color: var(--good); }
+        .row .value.mid { color: var(--mid); }
+        .row .value.bad { color: var(--bad); }
+
+        .message {
+          padding: 18px 0 4px;
+          font-size: 14px;
+          color: var(--muted);
+          text-align: center;
+          line-height: 1.5;
+        }
+
+        .message.error { color: var(--bad); }
+
+        @media (prefers-reduced-motion: reduce) {
+          .signal span, .signal.pulse span { animation: none !important; transition: none !important; }
+        }
       </style>
     </head>
     <body>
-      <div class="card">
-        <h2>Status Koneksi WiFi Anda</h2>
-        <div id="hasil">Mendeteksi Access Point...</div>
-      </div>
+      <main class="panel">
+        <div class="signal pulse" id="signal">
+          <span></span><span></span><span></span><span></span>
+        </div>
+        <h1>Status koneksi Wi-Fi Anda</h1>
+        <p class="subtitle" id="subtitle">Mencari access point&hellip;</p>
+        <div id="hasil"></div>
+      </main>
       <script>
       const params = new URLSearchParams(window.location.search);
       const ipParam = params.get('ip') ? '?ip=' + encodeURIComponent(params.get('ip')) : '';
 
-        fetch('/api/cek-ap' + ipParam)
-            .then(res => res.json())
-            .then(data => {
-            const el = document.getElementById('hasil');
-            if (!data.sukses) {
-              el.innerHTML = '<p>' + data.pesan + '</p>';
-              return;
-            }
-            el.innerHTML = \`
-              <div class="item"><span class="label">Access Point:</span> \${data.terhubung_ke_ap}</div>
-              <div class="item"><span class="label">Model AP:</span> \${data.model_ap}</div>
-              <div class="item"><span class="label">Perangkat:</span> \${data.nama_device}</div>
-              <div class="item"><span class="label">IP Address:</span> \${data.ip}</div>
-              <div class="item"><span class="label">Tipe Koneksi:</span> \${data.tipe_koneksi}</div>
-              <div class="item"><span class="label">Sinyal:</span> \${data.sinyal_dbm} dBm</div>
-            \`;
-          })
-          .catch(() => {
-            document.getElementById('hasil').innerHTML = '<p>Terjadi kesalahan saat menghubungi server.</p>';
-          });
+      const signalEl = document.getElementById('signal');
+      const bars = signalEl.querySelectorAll('span');
+      const subtitleEl = document.getElementById('subtitle');
+      const hasilEl = document.getElementById('hasil');
+
+      function strengthFromDbm(dbm) {
+        const n = Number(dbm);
+        if (Number.isNaN(n)) return 0;
+        if (n >= -55) return 4;
+        if (n >= -67) return 3;
+        if (n >= -75) return 2;
+        return 1;
+      }
+
+      function colorClassFromDbm(dbm) {
+        const n = Number(dbm);
+        if (Number.isNaN(n)) return '';
+        if (n >= -67) return 'good';
+        if (n >= -75) return 'mid';
+        return 'bad';
+      }
+
+      function row(label, value, valueClass) {
+        return '<div class="row"><span class="label">' + label + '</span>' +
+          '<span class="value' + (valueClass ? ' ' + valueClass : '') + '">' + value + '</span></div>';
+      }
+
+      function setBars(level, accentClass) {
+        bars.forEach((bar, i) => {
+          bar.style.background = i < level ? 'var(--' + (accentClass || 'good') + ')' : 'var(--border)';
+        });
+      }
+
+      fetch('/api/cek-ap' + ipParam)
+        .then(res => res.json())
+        .then(data => {
+          signalEl.classList.remove('pulse');
+
+          if (!data.sukses) {
+            setBars(0);
+            subtitleEl.textContent = 'Tidak terhubung';
+            hasilEl.innerHTML = '<p class="message error">' + data.pesan + '</p>';
+            return;
+          }
+
+          const strengthClass = colorClassFromDbm(data.sinyal_dbm);
+          setBars(strengthFromDbm(data.sinyal_dbm), strengthClass || 'good');
+          subtitleEl.textContent = data.ip;
+
+          hasilEl.innerHTML =
+            '<div class="rows">' +
+            row('Access point', data.terhubung_ke_ap) +
+            row('Model AP', data.model_ap) +
+            row('Perangkat', data.nama_device) +
+            row('Tipe koneksi', data.tipe_koneksi) +
+            row('Kekuatan sinyal', data.sinyal_dbm + ' dBm', strengthClass) +
+            '</div>';
+        })
+        .catch(() => {
+          signalEl.classList.remove('pulse');
+          setBars(0);
+          subtitleEl.textContent = 'Tidak terhubung';
+          hasilEl.innerHTML = '<p class="message error">Terjadi kesalahan saat menghubungi server. Coba muat ulang halaman.</p>';
+        });
       </script>
     </body>
     </html>
