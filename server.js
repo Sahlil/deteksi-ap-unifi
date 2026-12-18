@@ -2,15 +2,75 @@ require('dotenv').config();
 const express = require('express');
 const axios = require('axios');
 const https = require('https');
+const fs = require('node:fs');
+const path = require('node:path');
+const dns = require('node:dns').promises;
+const net = require('node:net');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const { DatabaseSync } = require('node:sqlite');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const execFileAsync = promisify(execFile);
+const DB_PATH = path.resolve(process.env.DB_PATH || './data/visitors.sqlite');
+const trustedProxies = (process.env.TRUST_PROXY || '')
+  .split(',')
+  .map((value) => value.trim())
+  .filter(Boolean);
+
+if (trustedProxies.length) app.set('trust proxy', trustedProxies);
 
 const UNIFI_HOST = process.env.UNIFI_HOST;
 const UNIFI_API_KEY = process.env.UNIFI_API_KEY;
 const UNIFI_SITE = process.env.UNIFI_SITE || 'default';
 
+fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+const db = new DatabaseSync(DB_PATH);
+db.exec(`
+  CREATE TABLE IF NOT EXISTS server_checks (
+    id INTEGER PRIMARY KEY,
+    checked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    gateway_host TEXT,
+    gateway_status TEXT NOT NULL,
+    gateway_latency_ms REAL,
+    internet_host TEXT NOT NULL,
+    internet_status TEXT NOT NULL,
+    internet_latency_ms REAL,
+    office_public_ip TEXT
+  );
 
+  CREATE TABLE IF NOT EXISTS visitor_events (
+    id INTEGER PRIMARY KEY,
+    visit_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    client_ip TEXT,
+    reverse_dns TEXT,
+    user_agent TEXT,
+    os_name TEXT,
+    browser_name TEXT,
+    device_type TEXT,
+    platform_hint TEXT,
+    effective_type TEXT,
+    downlink_mbps REAL,
+    rtt_ms REAL,
+    is_online INTEGER,
+    client_ping_ms REAL,
+    server_check_id INTEGER REFERENCES server_checks(id)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_visitor_events_created_at
+    ON visitor_events(created_at);
+  CREATE INDEX IF NOT EXISTS idx_visitor_events_visit_id
+    ON visitor_events(visit_id);
+`);
+
+app.use(express.json({ limit: '16kb' }));
+
+let diagnosticsCache = null;
+let diagnosticsCacheExpiresAt = 0;
+let diagnosticsInFlight = null;
 
 // Instance Axios khusus untuk UniFi OS lokal (abaikan SSL self-signed)
 const unifiApi = axios.create({
@@ -27,10 +87,228 @@ const unifiApi = axios.create({
 
 // Fungsi pembantu mengambil IP asli pengunjung
 function getClientIp(req) {
-  const forwarded = req.headers['x-forwarded-for'];
-  const rawIp = forwarded ? forwarded.split(',')[0].trim() : req.socket.remoteAddress;
+  const rawIp = req.ip;
   return rawIp ? rawIp.replace(/^::ffff:/, '') : '';
 }
+
+function isLocalIp(ip) {
+  if (net.isIPv4(ip)) {
+    const parts = ip.split('.').map(Number);
+    return (
+      parts[0] === 10 ||
+      parts[0] === 127 ||
+      (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
+      (parts[0] === 192 && parts[1] === 168)
+    );
+  }
+
+  const normalized = ip.toLowerCase();
+  return net.isIPv6(ip) && (
+    normalized === '::1' ||
+    normalized.startsWith('fc') ||
+    normalized.startsWith('fd') ||
+    /^fe[89ab]/.test(normalized)
+  );
+}
+
+async function getReverseDns(ip) {
+  if (!isLocalIp(ip)) return null;
+
+  try {
+    const names = await dns.reverse(ip);
+    return names[0] || null;
+  } catch (error) {
+    if (!['ENOTFOUND', 'ENODATA', 'ESERVFAIL', 'ETIMEOUT'].includes(error.code)) {
+      console.error('Reverse DNS gagal:', error.message);
+    }
+    return null;
+  }
+}
+
+async function getGatewayHost() {
+  if (process.env.GATEWAY_HOST) return process.env.GATEWAY_HOST;
+
+  try {
+    const { stdout } = await execFileAsync('ip', ['route', 'show', 'default'], { timeout: 2000 });
+    return stdout.match(/\bvia\s+([0-9a-f:.]+)/i)?.[1] || null;
+  } catch (error) {
+    console.error('Gateway tidak dapat dideteksi otomatis:', error.message);
+    return null;
+  }
+}
+
+async function pingHost(host) {
+  if (!host) return { status: 'unknown', latency_ms: null };
+  if (!net.isIP(host) && !/^[a-z0-9.-]+$/i.test(host)) {
+    return { status: 'invalid_host', latency_ms: null };
+  }
+
+  try {
+    const { stdout } = await execFileAsync(
+      'ping',
+      ['-n', '-c', '1', '-W', '2', '--', host],
+      { timeout: 3000 }
+    );
+    const latency = stdout.match(/time[=<]([\d.]+)\s*ms/i)?.[1];
+    return { status: 'up', latency_ms: latency ? Number(latency) : null };
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      console.error('Perintah ping tidak tersedia di server.');
+      return { status: 'unavailable', latency_ms: null };
+    }
+    return { status: 'down', latency_ms: null };
+  }
+}
+
+async function getOfficePublicIp() {
+  const url = process.env.PUBLIC_IP_URL || 'https://api.ipify.org?format=json';
+
+  try {
+    const { data } = await axios.get(url, { timeout: 5000 });
+    const ip = typeof data === 'string' ? data.trim() : data.ip;
+    return typeof ip === 'string' && net.isIP(ip) ? ip : null;
+  } catch (error) {
+    console.error('IP publik kantor tidak dapat diperoleh:', error.message);
+    return null;
+  }
+}
+
+async function getServerDiagnostics() {
+  if (diagnosticsCache && Date.now() < diagnosticsCacheExpiresAt) {
+    return diagnosticsCache;
+  }
+  if (diagnosticsInFlight) return diagnosticsInFlight;
+
+  diagnosticsInFlight = (async () => {
+    const gatewayHost = await getGatewayHost();
+    const internetHost = process.env.INTERNET_CHECK_HOST || '8.8.8.8';
+    const [gateway, internet, officePublicIp] = await Promise.all([
+      pingHost(gatewayHost),
+      pingHost(internetHost),
+      getOfficePublicIp(),
+    ]);
+
+    const result = {
+      gateway_status: gateway.status,
+      gateway_latency_ms: gateway.latency_ms,
+      internet_status: internet.status,
+      internet_latency_ms: internet.latency_ms,
+      office_public_ip: officePublicIp,
+    };
+    const inserted = db.prepare(`
+      INSERT INTO server_checks (
+        gateway_host, gateway_status, gateway_latency_ms,
+        internet_host, internet_status, internet_latency_ms, office_public_ip
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      gatewayHost,
+      gateway.status,
+      gateway.latency_ms,
+      internetHost,
+      internet.status,
+      internet.latency_ms,
+      officePublicIp
+    );
+
+    diagnosticsCache = { ...result, check_id: Number(inserted.lastInsertRowid) };
+    diagnosticsCacheExpiresAt = Date.now() + 60_000;
+    return diagnosticsCache;
+  })();
+
+  try {
+    return await diagnosticsInFlight;
+  } finally {
+    diagnosticsInFlight = null;
+  }
+}
+
+function boundedString(value, maxLength = 256) {
+  return typeof value === 'string' ? value.slice(0, maxLength) : null;
+}
+
+function finiteNumber(value, max = 1_000_000) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= max
+    ? value
+    : null;
+}
+
+const insertVisitorEvent = db.prepare(`
+  INSERT INTO visitor_events (
+    visit_id, event_type, client_ip, reverse_dns, user_agent, os_name, browser_name,
+    device_type, platform_hint, effective_type, downlink_mbps, rtt_ms, is_online,
+    client_ping_ms, server_check_id
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`);
+
+app.get('/api/ping', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json({ sukses: true, timestamp: Date.now() });
+});
+
+app.post('/api/visitor-events', async (req, res) => {
+  const {
+    visit_id: visitId,
+    event_type: eventType,
+    user_agent: userAgent,
+    os_name: osName,
+    browser_name: browserName,
+    device_type: deviceType,
+    platform_hint: platformHint,
+    effective_type: effectiveType,
+    downlink_mbps: downlinkMbps,
+    rtt_ms: rttMs,
+    is_online: isOnline,
+    client_ping_ms: clientPingMs,
+  } = req.body || {};
+  const validEventTypes = ['page-load', 'online', 'offline', 'connection-change', 'ping-test'];
+
+  if (
+    typeof visitId !== 'string' ||
+    visitId.length > 80 ||
+    !validEventTypes.includes(eventType)
+  ) {
+    return res.status(400).json({ sukses: false, pesan: 'Data event tidak valid.' });
+  }
+
+  try {
+    const clientIp = getClientIp(req);
+    const [reverseDns, server] = await Promise.all([
+      getReverseDns(clientIp),
+      getServerDiagnostics(),
+    ]);
+    insertVisitorEvent.run(
+      visitId,
+      eventType,
+      clientIp || null,
+      reverseDns,
+      boundedString(userAgent, 1024),
+      boundedString(osName, 100),
+      boundedString(browserName, 100),
+      boundedString(deviceType, 50),
+      boundedString(platformHint, 100),
+      boundedString(effectiveType, 30),
+      finiteNumber(downlinkMbps),
+      finiteNumber(rttMs),
+      typeof isOnline === 'boolean' ? Number(isOnline) : null,
+      finiteNumber(clientPingMs, 60_000),
+      server.check_id
+    );
+
+    return res.json({
+      sukses: true,
+      server: {
+        gateway_status: server.gateway_status,
+        gateway_latency_ms: server.gateway_latency_ms,
+        internet_status: server.internet_status,
+        internet_latency_ms: server.internet_latency_ms,
+        office_public_ip: server.office_public_ip,
+      },
+    });
+  } catch (error) {
+    console.error('Data pengunjung gagal disimpan:', error.message);
+    return res.status(500).json({ sukses: false, pesan: 'Data jaringan gagal disimpan.' });
+  }
+});
 
 // Cache sederhana untuk Site ID agar tidak perlu request berulang kali
 let cachedSiteId = null;
@@ -145,9 +423,7 @@ app.get('/', (req, res) => {
 
         * { box-sizing: border-box; }
 
-        html, body {
-          height: 100%;
-        }
+        html, body { min-height: 100%; }
 
         body {
           margin: 0;
@@ -157,14 +433,16 @@ app.get('/', (req, res) => {
             radial-gradient(60% 50% at 50% 0%, rgba(53, 211, 153, 0.10), transparent 70%),
             var(--bg);
           display: flex;
-          align-items: center;
+          align-items: flex-start;
           justify-content: center;
           padding: 24px;
+          min-height: 100vh;
         }
 
         .panel {
           width: 100%;
-          max-width: 400px;
+          max-width: 520px;
+          margin: auto;
           background: var(--panel);
           border: 1px solid var(--border);
           border-radius: 4px;
@@ -260,6 +538,33 @@ app.get('/', (req, res) => {
 
         .message.error { color: var(--bad); }
 
+        .section-title {
+          margin: 26px 0 10px;
+          font-size: 14px;
+          font-weight: 600;
+        }
+
+        .notice {
+          margin: 0 0 16px;
+          color: var(--muted);
+          font-size: 12px;
+          line-height: 1.5;
+        }
+
+        .action {
+          width: 100%;
+          margin-top: 16px;
+          padding: 11px 14px;
+          border: 1px solid var(--border);
+          border-radius: 4px;
+          color: var(--text);
+          background: #18212c;
+          font: inherit;
+          cursor: pointer;
+        }
+
+        .action:disabled { opacity: 0.6; cursor: wait; }
+
         @media (prefers-reduced-motion: reduce) {
           .signal span, .signal.pulse span { animation: none !important; transition: none !important; }
         }
@@ -273,6 +578,15 @@ app.get('/', (req, res) => {
         <h1>Status koneksi Wi-Fi Anda</h1>
         <p class="subtitle" id="subtitle">Mencari access point&hellip;</p>
         <div id="hasil"></div>
+        <h2 class="section-title">Diagnostik koneksi</h2>
+        <p class="notice">
+          Untuk diagnostik internal, halaman ini otomatis menyimpan alamat IP, informasi browser/perangkat,
+          status koneksi, dan hasil pemeriksaan server ke database lokal.
+        </p>
+        <div class="rows" id="browser-status"></div>
+        <button class="action" id="ping-button" type="button">Cek ping ke server</button>
+        <p class="message" id="ping-result" aria-live="polite">Ping belum dijalankan.</p>
+        <div class="rows" id="server-status"></div>
       </main>
       <script>
       const params = new URLSearchParams(window.location.search);
@@ -282,6 +596,129 @@ app.get('/', (req, res) => {
       const bars = signalEl.querySelectorAll('span');
       const subtitleEl = document.getElementById('subtitle');
       const hasilEl = document.getElementById('hasil');
+      const browserStatusEl = document.getElementById('browser-status');
+      const serverStatusEl = document.getElementById('server-status');
+      const pingButton = document.getElementById('ping-button');
+      const pingResultEl = document.getElementById('ping-result');
+      const browserConnection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+      const visitId = typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : Date.now() + '-' + Math.random().toString(36).slice(2);
+
+      function detectOs(userAgent, platform) {
+        const source = (platform || '') + ' ' + userAgent;
+        if (/Windows/i.test(source)) return 'Windows';
+        if (/Android/i.test(source)) return 'Android';
+        if (/iPhone|iPad|iPod|iOS/i.test(source)) return 'iOS';
+        if (/Mac OS|Macintosh|macOS/i.test(source)) return 'macOS';
+        if (/Linux/i.test(source)) return 'Linux';
+        return 'Tidak diketahui';
+      }
+
+      function detectBrowser(userAgent, brands) {
+        const brandNames = (brands || []).map(item => item.brand).join(' ');
+        const source = brandNames + ' ' + userAgent;
+        if (/Edg|Microsoft Edge/i.test(source)) return 'Microsoft Edge';
+        if (/OPR|Opera/i.test(source)) return 'Opera';
+        if (/Firefox/i.test(source)) return 'Firefox';
+        if (/Chrome|Chromium/i.test(source)) return 'Chrome';
+        if (/Safari/i.test(source)) return 'Safari';
+        return 'Tidak diketahui';
+      }
+
+      function getDeviceType(userAgent, isMobile) {
+        if (/iPad|Tablet/i.test(userAgent)) return 'Tablet';
+        if (isMobile || /Mobi|iPhone|Android/i.test(userAgent)) return 'Mobile';
+        return 'Desktop';
+      }
+
+      function connectionSnapshot() {
+        const userAgent = navigator.userAgent || '';
+        const hints = navigator.userAgentData;
+        const platformHint = hints?.platform || navigator.platform || '';
+        const effectiveType = browserConnection?.effectiveType || '';
+        const connectionType = browserConnection?.type || effectiveType || 'Tidak tersedia';
+        const downlink = Number.isFinite(browserConnection?.downlink)
+          ? browserConnection.downlink + ' Mbps'
+          : 'Tidak tersedia';
+        const rtt = Number.isFinite(browserConnection?.rtt)
+          ? browserConnection.rtt + ' ms'
+          : 'Tidak tersedia';
+
+        return {
+          user_agent: userAgent,
+          os_name: detectOs(userAgent, platformHint),
+          browser_name: detectBrowser(userAgent, hints?.brands),
+          device_type: getDeviceType(userAgent, hints?.mobile),
+          platform_hint: platformHint,
+          effective_type: effectiveType || browserConnection?.type || '',
+          downlink_mbps: Number.isFinite(browserConnection?.downlink) ? browserConnection.downlink : null,
+          rtt_ms: Number.isFinite(browserConnection?.rtt) ? browserConnection.rtt : null,
+          is_online: navigator.onLine,
+          display_connection: connectionType + ' · ' + downlink + ' · RTT ' + rtt
+        };
+      }
+
+      function renderRows(container, entries) {
+        container.replaceChildren();
+        entries.forEach(([label, value, valueClass]) => {
+          const item = document.createElement('div');
+          const labelEl = document.createElement('span');
+          const valueEl = document.createElement('span');
+          item.className = 'row';
+          labelEl.className = 'label';
+          valueEl.className = 'value' + (valueClass ? ' ' + valueClass : '');
+          labelEl.textContent = label;
+          valueEl.textContent = value == null || value === '' ? 'Tidak tersedia' : String(value);
+          item.append(labelEl, valueEl);
+          container.append(item);
+        });
+      }
+
+      function renderBrowserStatus() {
+        const info = connectionSnapshot();
+        renderRows(browserStatusEl, [
+          ['Sistem operasi', info.os_name],
+          ['Browser / perangkat', info.browser_name + ' · ' + info.device_type],
+          ['Status online', info.is_online ? 'Online' : 'Offline', info.is_online ? 'good' : 'bad'],
+          ['Koneksi browser', info.display_connection]
+        ]);
+      }
+
+      function renderServerStatus(server) {
+        if (!server) return;
+        renderRows(serverStatusEl, [
+          ['Gateway kantor', server.gateway_status + (server.gateway_latency_ms == null ? '' : ' · ' + server.gateway_latency_ms + ' ms')],
+          ['Internet (8.8.8.8)', server.internet_status + (server.internet_latency_ms == null ? '' : ' · ' + server.internet_latency_ms + ' ms')],
+          ['IP publik kantor', server.office_public_ip || 'Tidak tersedia']
+        ]);
+      }
+
+      async function recordVisitorEvent(eventType, clientPingMs) {
+        const info = connectionSnapshot();
+        const response = await fetch('/api/visitor-events', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            visit_id: visitId,
+            event_type: eventType,
+            user_agent: info.user_agent,
+            os_name: info.os_name,
+            browser_name: info.browser_name,
+            device_type: info.device_type,
+            platform_hint: info.platform_hint,
+            effective_type: info.effective_type,
+            downlink_mbps: info.downlink_mbps,
+            rtt_ms: info.rtt_ms,
+            is_online: info.is_online,
+            client_ping_ms: clientPingMs
+          })
+        });
+        if (!response.ok) throw new Error('Gagal mengirim data diagnostik.');
+        const result = await response.json();
+        if (!result.sukses) throw new Error(result.pesan || 'Data diagnostik gagal disimpan.');
+        renderServerStatus(result.server);
+      }
 
       function strengthFromDbm(dbm) {
         const n = Number(dbm);
@@ -310,6 +747,42 @@ app.get('/', (req, res) => {
           bar.style.background = i < level ? 'var(--' + (accentClass || 'good') + ')' : 'var(--border)';
         });
       }
+
+      renderBrowserStatus();
+      recordVisitorEvent('page-load').catch(error => {
+        console.error('Pencatatan diagnostik gagal:', error);
+        serverStatusEl.textContent = 'Data diagnostik belum dapat disimpan.';
+      });
+
+      window.addEventListener('online', () => {
+        renderBrowserStatus();
+        recordVisitorEvent('online').catch(error => console.error('Pencatatan status online gagal:', error));
+      });
+      window.addEventListener('offline', () => {
+        renderBrowserStatus();
+        recordVisitorEvent('offline').catch(error => console.error('Pencatatan status offline gagal:', error));
+      });
+      browserConnection?.addEventListener('change', () => {
+        renderBrowserStatus();
+        recordVisitorEvent('connection-change').catch(error => console.error('Pencatatan perubahan koneksi gagal:', error));
+      });
+      pingButton.addEventListener('click', async () => {
+        pingButton.disabled = true;
+        pingResultEl.textContent = 'Mengukur ping...';
+        const startedAt = performance.now();
+        try {
+          const response = await fetch('/api/ping', { cache: 'no-store' });
+          if (!response.ok) throw new Error('Server mengembalikan status ' + response.status);
+          await response.json();
+          const pingMs = Math.round((performance.now() - startedAt) * 10) / 10;
+          pingResultEl.textContent = 'Ping browser ke server: ' + pingMs + ' ms';
+          await recordVisitorEvent('ping-test', pingMs);
+        } catch (error) {
+          pingResultEl.textContent = 'Tes ping gagal: ' + error.message;
+        } finally {
+          pingButton.disabled = false;
+        }
+      });
 
       fetch('/api/cek-ap' + ipParam)
         .then(res => res.json())
