@@ -1,0 +1,19 @@
+{
+  "name": "deteksi-ap-unifi",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "axios": "^1.22.0",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "node-unifi": "^2.5.1"
+  }
+}
