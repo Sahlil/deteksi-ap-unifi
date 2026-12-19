@@ -66,6 +66,44 @@ db.exec(`
     ON visitor_events(visit_id);
 `);
 
+// Kolom tambahan dari browser pengunjung. Ditambahkan via migrasi agar database lama tetap jalan.
+// [nama kolom, tipe SQLite, fungsi sanitasi]
+const CLIENT_FIELDS = [
+  // Perangkat & browser
+  ['screen_width', 'INTEGER', (v) => intInRange(v, 0, 100_000)],
+  ['screen_height', 'INTEGER', (v) => intInRange(v, 0, 100_000)],
+  ['pixel_ratio', 'REAL', (v) => finiteNumber(v, 20)],
+  ['cpu_cores', 'INTEGER', (v) => intInRange(v, 0, 1024)],
+  ['device_memory_gb', 'REAL', (v) => finiteNumber(v, 1024)],
+  ['language', 'TEXT', (v) => boundedString(v, 50)],
+  ['time_zone', 'TEXT', (v) => boundedString(v, 80)],
+  ['battery_level_pct', 'REAL', (v) => finiteNumber(v, 100)],
+  ['battery_charging', 'INTEGER', boolToInt],
+  // Performa & jaringan
+  ['nav_dns_ms', 'REAL', (v) => finiteNumber(v, 600_000)],
+  ['nav_tcp_ms', 'REAL', (v) => finiteNumber(v, 600_000)],
+  ['nav_tls_ms', 'REAL', (v) => finiteNumber(v, 600_000)],
+  ['nav_ttfb_ms', 'REAL', (v) => finiteNumber(v, 600_000)],
+  ['nav_load_ms', 'REAL', (v) => finiteNumber(v, 600_000)],
+  ['download_mbps', 'REAL', (v) => finiteNumber(v, 100_000)],
+  ['download_bytes', 'INTEGER', (v) => intInRange(v, 0, 100_000_000)],
+  ['webrtc_candidates', 'TEXT', (v) => boundedString(v, 1000)],
+  // Interaksi & konteks
+  ['screen_orientation', 'TEXT', (v) => boundedString(v, 40)],
+  ['secure_context', 'INTEGER', boolToInt],
+  ['supports_websocket', 'INTEGER', boolToInt],
+  ['supports_service_worker', 'INTEGER', boolToInt],
+];
+
+{
+  const existing = new Set(
+    db.prepare('PRAGMA table_info(visitor_events)').all().map((col) => col.name)
+  );
+  for (const [name, type] of [...CLIENT_FIELDS, ['client_clock_skew_ms', 'REAL']]) {
+    if (!existing.has(name)) db.exec(`ALTER TABLE visitor_events ADD COLUMN ${name} ${type}`);
+  }
+}
+
 app.use(express.json({ limit: '16kb' }));
 
 let diagnosticsCache = null;
@@ -232,17 +270,50 @@ function finiteNumber(value, max = 1_000_000) {
     : null;
 }
 
+function intInRange(value, min, max) {
+  return Number.isInteger(value) && value >= min && value <= max ? value : null;
+}
+
+function boolToInt(value) {
+  return typeof value === 'boolean' ? Number(value) : null;
+}
+
+// Selisih jam server - jam perangkat (ms). Positif = jam perangkat terlambat.
+function clockSkewMs(clientEpochMs) {
+  if (typeof clientEpochMs !== 'number' || !Number.isFinite(clientEpochMs)) return null;
+  const skew = Date.now() - clientEpochMs;
+  return Math.abs(skew) <= 10 * 365 * 24 * 3600 * 1000 ? skew : null;
+}
+
+const BASE_COLUMNS = [
+  'visit_id', 'event_type', 'client_ip', 'reverse_dns', 'user_agent', 'os_name', 'browser_name',
+  'device_type', 'platform_hint', 'effective_type', 'downlink_mbps', 'rtt_ms', 'is_online',
+  'client_ping_ms', 'server_check_id', 'client_clock_skew_ms',
+];
+const ALL_COLUMNS = [...BASE_COLUMNS, ...CLIENT_FIELDS.map(([name]) => name)];
 const insertVisitorEvent = db.prepare(`
-  INSERT INTO visitor_events (
-    visit_id, event_type, client_ip, reverse_dns, user_agent, os_name, browser_name,
-    device_type, platform_hint, effective_type, downlink_mbps, rtt_ms, is_online,
-    client_ping_ms, server_check_id
-  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  INSERT INTO visitor_events (${ALL_COLUMNS.join(', ')})
+  VALUES (${ALL_COLUMNS.map(() => '?').join(', ')})
 `);
 
 app.get('/api/ping', (req, res) => {
   res.set('Cache-Control', 'no-store');
   res.json({ sukses: true, timestamp: Date.now() });
+});
+
+// File dummy untuk tes kecepatan unduh lokal (perangkat -> server kantor).
+// Isi acak agar tidak bisa dikompresi oleh proxy.
+const DOWNLOAD_TEST_MAX_MB = 5;
+const downloadTestBuffer = require('node:crypto').randomBytes(DOWNLOAD_TEST_MAX_MB * 1024 * 1024);
+
+app.get('/api/download-test', (req, res) => {
+  const mb = Math.min(Math.max(Number.parseInt(req.query.mb, 10) || 2, 1), DOWNLOAD_TEST_MAX_MB);
+  res.set({
+    'Cache-Control': 'no-store',
+    'Content-Type': 'application/octet-stream',
+    'Content-Encoding': 'identity',
+  });
+  res.end(downloadTestBuffer.subarray(0, mb * 1024 * 1024));
 });
 
 app.post('/api/visitor-events', async (req, res) => {
@@ -259,8 +330,13 @@ app.post('/api/visitor-events', async (req, res) => {
     rtt_ms: rttMs,
     is_online: isOnline,
     client_ping_ms: clientPingMs,
+    client_epoch_ms: clientEpochMs,
   } = req.body || {};
-  const validEventTypes = ['page-load', 'online', 'offline', 'connection-change', 'ping-test'];
+  const body = req.body || {};
+  const validEventTypes = [
+    'page-load', 'online', 'offline', 'connection-change', 'ping-test',
+    'download-test', 'orientation-change', 'battery-change',
+  ];
 
   if (
     typeof visitId !== 'string' ||
@@ -271,6 +347,7 @@ app.post('/api/visitor-events', async (req, res) => {
   }
 
   try {
+    const skew = clockSkewMs(clientEpochMs);
     const clientIp = getClientIp(req);
     const [reverseDns, server] = await Promise.all([
       getReverseDns(clientIp),
@@ -291,11 +368,14 @@ app.post('/api/visitor-events', async (req, res) => {
       finiteNumber(rttMs),
       typeof isOnline === 'boolean' ? Number(isOnline) : null,
       finiteNumber(clientPingMs, 60_000),
-      server.check_id
+      server.check_id,
+      skew,
+      ...CLIENT_FIELDS.map(([name, , sanitize]) => sanitize(body[name]))
     );
 
     return res.json({
       sukses: true,
+      client_clock_skew_ms: skew,
       server: {
         gateway_status: server.gateway_status,
         gateway_latency_ms: server.gateway_latency_ms,
@@ -565,12 +645,28 @@ app.get('/', (req, res) => {
 
         .action:disabled { opacity: 0.6; cursor: wait; }
 
+        .offline-banner {
+          position: fixed;
+          top: 0; left: 0; right: 0;
+          padding: 10px 16px;
+          background: var(--bad);
+          color: #fff;
+          font-size: 14px;
+          font-weight: 600;
+          text-align: center;
+          z-index: 10;
+        }
+        .offline-banner[hidden] { display: none; }
+
         @media (prefers-reduced-motion: reduce) {
           .signal span, .signal.pulse span { animation: none !important; transition: none !important; }
         }
       </style>
     </head>
     <body>
+      <div class="offline-banner" id="offline-banner" role="alert" hidden>
+        Koneksi terputus — perangkat Anda sedang offline.
+      </div>
       <main class="panel">
         <div class="signal pulse" id="signal">
           <span></span><span></span><span></span><span></span>
@@ -580,13 +676,22 @@ app.get('/', (req, res) => {
         <div id="hasil"></div>
         <h2 class="section-title">Diagnostik koneksi</h2>
         <p class="notice">
-          Untuk diagnostik internal, halaman ini otomatis menyimpan alamat IP, informasi browser/perangkat,
-          status koneksi, dan hasil pemeriksaan server ke database lokal.
+          Untuk diagnostik internal, halaman ini otomatis menyimpan alamat IP, informasi browser/perangkat
+          (layar, CPU/RAM, bahasa, zona waktu, baterai), performa muat halaman, status koneksi,
+          kandidat jaringan WebRTC, dan hasil pemeriksaan server ke database lokal.
         </p>
         <div class="rows" id="browser-status"></div>
         <button class="action" id="ping-button" type="button">Cek ping ke server</button>
         <p class="message" id="ping-result" aria-live="polite">Ping belum dijalankan.</p>
+        <button class="action" id="download-button" type="button">Tes kecepatan unduh ke server (2 MB)</button>
+        <p class="message" id="download-result" aria-live="polite">Tes unduh belum dijalankan.</p>
         <div class="rows" id="server-status"></div>
+        <h2 class="section-title">Perangkat &amp; browser</h2>
+        <div class="rows" id="device-status"></div>
+        <h2 class="section-title">Performa muat halaman</h2>
+        <div class="rows" id="perf-status"></div>
+        <h2 class="section-title">Konteks &amp; fitur</h2>
+        <div class="rows" id="context-status"></div>
       </main>
       <script>
       const params = new URLSearchParams(window.location.search);
@@ -659,6 +764,158 @@ app.get('/', (req, res) => {
         };
       }
 
+      const deviceStatusEl = document.getElementById('device-status');
+      const perfStatusEl = document.getElementById('perf-status');
+      const contextStatusEl = document.getElementById('context-status');
+      const offlineBannerEl = document.getElementById('offline-banner');
+      const downloadButton = document.getElementById('download-button');
+      const downloadResultEl = document.getElementById('download-result');
+
+      let batteryInfo = null;
+      let webrtcCandidates = null;
+      let lastDownload = null;
+      let lastClockSkewMs = null;
+
+      function round1(n) {
+        return Math.round(n * 10) / 10;
+      }
+
+      function msOrNull(n) {
+        return Number.isFinite(n) && n >= 0 ? round1(n) : null;
+      }
+
+      function deviceSnapshot() {
+        let timeZone = null;
+        try { timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || null; } catch (e) {}
+        return {
+          screen_width: window.screen?.width ?? null,
+          screen_height: window.screen?.height ?? null,
+          pixel_ratio: Number.isFinite(window.devicePixelRatio) ? window.devicePixelRatio : null,
+          cpu_cores: Number.isInteger(navigator.hardwareConcurrency) ? navigator.hardwareConcurrency : null,
+          device_memory_gb: Number.isFinite(navigator.deviceMemory) ? navigator.deviceMemory : null,
+          language: navigator.language || null,
+          time_zone: timeZone,
+          battery_level_pct: batteryInfo ? batteryInfo.level : null,
+          battery_charging: batteryInfo ? batteryInfo.charging : null,
+          screen_orientation: window.screen?.orientation?.type
+            || (window.matchMedia('(orientation: portrait)').matches ? 'portrait' : 'landscape'),
+          secure_context: window.isSecureContext,
+          supports_websocket: 'WebSocket' in window,
+          supports_service_worker: 'serviceWorker' in navigator,
+          webrtc_candidates: webrtcCandidates,
+          download_mbps: lastDownload ? lastDownload.mbps : null,
+          download_bytes: lastDownload ? lastDownload.bytes : null
+        };
+      }
+
+      function navTiming() {
+        const nav = performance.getEntriesByType?.('navigation')?.[0];
+        if (!nav) return {};
+        const tls = nav.secureConnectionStart > 0 ? nav.connectEnd - nav.secureConnectionStart : null;
+        const tcp = nav.connectEnd - nav.connectStart - (tls || 0);
+        return {
+          nav_dns_ms: msOrNull(nav.domainLookupEnd - nav.domainLookupStart),
+          nav_tcp_ms: msOrNull(tcp),
+          nav_tls_ms: tls == null ? null : msOrNull(tls),
+          nav_ttfb_ms: msOrNull(nav.responseStart - nav.requestStart),
+          nav_load_ms: nav.loadEventEnd > 0 ? msOrNull(nav.loadEventEnd - nav.startTime) : null
+        };
+      }
+
+      function yesNo(value) {
+        return value == null ? null : (value ? 'Ya' : 'Tidak');
+      }
+
+      function msText(value) {
+        return value == null ? null : value + ' ms';
+      }
+
+      function renderExtraStatus() {
+        const d = deviceSnapshot();
+        const n = navTiming();
+        let skewText = null;
+        let skewClass = '';
+        if (lastClockSkewMs != null) {
+          const seconds = Math.round(lastClockSkewMs / 1000);
+          skewText = Math.abs(seconds) <= 2 ? 'Sinkron (±' + Math.abs(seconds) + ' dtk)'
+            : (seconds > 0 ? 'Terlambat ' : 'Terlalu cepat ') + Math.abs(seconds) + ' dtk';
+          skewClass = Math.abs(seconds) > 60 ? 'bad' : (Math.abs(seconds) > 5 ? 'mid' : 'good');
+        }
+        renderRows(deviceStatusEl, [
+          ['Resolusi layar', d.screen_width && d.screen_height
+            ? d.screen_width + ' × ' + d.screen_height + ' @' + d.pixel_ratio + 'x' : null],
+          ['Core CPU (logis)', d.cpu_cores],
+          ['Perkiraan RAM', d.device_memory_gb == null ? 'Tidak tersedia (bukan Chromium)' : d.device_memory_gb + ' GB'],
+          ['Bahasa', d.language],
+          ['Zona waktu', d.time_zone],
+          ['Jam perangkat vs server', skewText, skewClass],
+          ['Baterai', batteryInfo
+            ? d.battery_level_pct + '%' + (d.battery_charging ? ' · mengisi daya' : ' · tidak mengisi')
+            : 'Tidak tersedia',
+            batteryInfo && !batteryInfo.charging && batteryInfo.level <= 20 ? 'bad' : '']
+        ]);
+        renderRows(perfStatusEl, [
+          ['DNS lookup', msText(n.nav_dns_ms)],
+          ['TCP handshake', msText(n.nav_tcp_ms)],
+          ['TLS/SSL handshake', n.nav_tls_ms == null ? 'Tidak ada (HTTP)' : msText(n.nav_tls_ms)],
+          ['Waktu ke byte pertama', msText(n.nav_ttfb_ms)],
+          ['Total muat halaman', msText(n.nav_load_ms)]
+        ]);
+        renderRows(contextStatusEl, [
+          ['Orientasi layar', d.screen_orientation],
+          ['Konteks aman (HTTPS)', yesNo(d.secure_context), d.secure_context ? 'good' : 'mid'],
+          ['WebSocket', yesNo(d.supports_websocket)],
+          ['Service Worker', yesNo(d.supports_service_worker)],
+          ['Kandidat jaringan WebRTC', webrtcCandidates == null ? 'Mendeteksi…' : webrtcCandidates]
+        ]);
+      }
+
+      async function initBattery() {
+        if (typeof navigator.getBattery !== 'function') return;
+        try {
+          const battery = await navigator.getBattery();
+          const update = () => {
+            batteryInfo = { level: round1(battery.level * 100), charging: battery.charging };
+            renderExtraStatus();
+          };
+          update();
+          battery.addEventListener('levelchange', update);
+          battery.addEventListener('chargingchange', () => {
+            update();
+            recordVisitorEvent('battery-change').catch(error => console.error('Pencatatan baterai gagal:', error));
+          });
+        } catch (error) {
+          console.warn('Battery API tidak tersedia:', error);
+        }
+      }
+
+      // Kandidat ICE lokal. Browser modern biasanya menyamarkan IP lokal sebagai *.local (mDNS).
+      async function gatherWebrtcCandidates() {
+        if (typeof window.RTCPeerConnection !== 'function') return 'Tidak didukung';
+        const found = new Set();
+        let pc;
+        try {
+          pc = new RTCPeerConnection({ iceServers: [] });
+          pc.createDataChannel('probe');
+          pc.onicecandidate = event => {
+            const parts = event.candidate?.candidate?.split(' ') || [];
+            if (parts[4]) found.add(parts[4] + (parts[7] ? ' (' + parts[7] + ')' : ''));
+          };
+          await pc.setLocalDescription(await pc.createOffer());
+          await new Promise(resolve => {
+            const timer = setTimeout(resolve, 1500);
+            pc.onicegatheringstatechange = () => {
+              if (pc.iceGatheringState === 'complete') { clearTimeout(timer); resolve(); }
+            };
+          });
+        } catch (error) {
+          console.warn('WebRTC gagal:', error);
+        } finally {
+          pc?.close();
+        }
+        return found.size ? Array.from(found).join(', ') : 'Tidak ada kandidat';
+      }
+
       function renderRows(container, entries) {
         container.replaceChildren();
         entries.forEach(([label, value, valueClass]) => {
@@ -677,6 +934,7 @@ app.get('/', (req, res) => {
 
       function renderBrowserStatus() {
         const info = connectionSnapshot();
+        offlineBannerEl.hidden = info.is_online;
         renderRows(browserStatusEl, [
           ['Sistem operasi', info.os_name],
           ['Browser / perangkat', info.browser_name + ' · ' + info.device_type],
@@ -711,13 +969,18 @@ app.get('/', (req, res) => {
             downlink_mbps: info.downlink_mbps,
             rtt_ms: info.rtt_ms,
             is_online: info.is_online,
-            client_ping_ms: clientPingMs
+            client_ping_ms: clientPingMs,
+            client_epoch_ms: Date.now(),
+            ...deviceSnapshot(),
+            ...navTiming()
           })
         });
         if (!response.ok) throw new Error('Gagal mengirim data diagnostik.');
         const result = await response.json();
         if (!result.sukses) throw new Error(result.pesan || 'Data diagnostik gagal disimpan.');
+        if (result.client_clock_skew_ms != null) lastClockSkewMs = result.client_clock_skew_ms;
         renderServerStatus(result.server);
+        renderExtraStatus();
       }
 
       function strengthFromDbm(dbm) {
@@ -749,9 +1012,50 @@ app.get('/', (req, res) => {
       }
 
       renderBrowserStatus();
-      recordVisitorEvent('page-load').catch(error => {
-        console.error('Pencatatan diagnostik gagal:', error);
-        serverStatusEl.textContent = 'Data diagnostik belum dapat disimpan.';
+      renderExtraStatus();
+
+      // Tunggu halaman selesai dimuat (agar Navigation Timing lengkap), baterai, dan WebRTC.
+      const pageLoaded = document.readyState === 'complete'
+        ? Promise.resolve()
+        : new Promise(resolve => window.addEventListener('load', resolve, { once: true }));
+      Promise.all([
+        pageLoaded.then(() => new Promise(resolve => setTimeout(resolve, 0))),
+        initBattery(),
+        gatherWebrtcCandidates().then(result => { webrtcCandidates = result; })
+      ])
+        .then(() => {
+          renderExtraStatus();
+          return recordVisitorEvent('page-load');
+        })
+        .catch(error => {
+          console.error('Pencatatan diagnostik gagal:', error);
+          serverStatusEl.textContent = 'Data diagnostik belum dapat disimpan.';
+        });
+
+      window.screen?.orientation?.addEventListener('change', () => {
+        renderExtraStatus();
+        recordVisitorEvent('orientation-change').catch(error => console.error('Pencatatan orientasi gagal:', error));
+      });
+
+      downloadButton.addEventListener('click', async () => {
+        downloadButton.disabled = true;
+        downloadResultEl.textContent = 'Mengunduh file uji...';
+        try {
+          const startedAt = performance.now();
+          const response = await fetch('/api/download-test?mb=2&t=' + Date.now(), { cache: 'no-store' });
+          if (!response.ok) throw new Error('Server mengembalikan status ' + response.status);
+          const data = await response.arrayBuffer();
+          const seconds = (performance.now() - startedAt) / 1000;
+          const mbps = round1((data.byteLength * 8) / seconds / 1e6);
+          lastDownload = { mbps, bytes: data.byteLength };
+          downloadResultEl.textContent = 'Kecepatan unduh ke server kantor: ' + mbps + ' Mbps (' +
+            round1(data.byteLength / 1048576) + ' MB dalam ' + round1(seconds) + ' dtk)';
+          await recordVisitorEvent('download-test');
+        } catch (error) {
+          downloadResultEl.textContent = 'Tes unduh gagal: ' + error.message;
+        } finally {
+          downloadButton.disabled = false;
+        }
       });
 
       window.addEventListener('online', () => {

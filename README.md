@@ -56,6 +56,7 @@ Aplikasi Node.js sederhana untuk mengetahui Access Point (AP) UniFi yang sedang 
 - API: `GET /api/cek-ap` mendeteksi perangkat berdasarkan IP pengunjung.
 - IP tertentu: `GET /api/cek-ap?ip=192.168.1.10` untuk mencari alamat IP secara eksplisit.
 - `GET /api/ping` menjadi target ringan tombol **Cek ping ke server**.
+- `GET /api/download-test?mb=2` mengirim file acak 1–5 MB untuk tombol **Tes kecepatan unduh** (perangkat → server kantor, bukan ke internet).
 
 Respons sukses API mencakup alamat IP, nama dan MAC perangkat, tipe koneksi, AP yang digunakan, model AP, kekuatan sinyal, serta channel. Jika client tidak ditemukan, endpoint mengembalikan HTTP `404`; jika gagal mengakses UniFi Controller, endpoint mengembalikan HTTP `500`.
 
@@ -64,6 +65,17 @@ Respons sukses API mencakup alamat IP, nama dan MAC perangkat, tipe koneksi, AP 
 Halaman menampilkan pemberitahuan bahwa data diagnostik dikumpulkan otomatis. Browser mengirimkan user-agent, perkiraan OS/browser/jenis perangkat, status online, dan nilai koneksi yang didukung browser (`effectiveType`, downlink, dan RTT). Nilai koneksi hanya tersedia di sebagian browser. Tombol ping mengukur waktu request dari browser ke server aplikasi.
 
 Backend menyimpan alamat IP pengunjung dan reverse DNS (jika IP lokal memiliki PTR), serta event kunjungan, perubahan koneksi, dan tes ping ke tabel `visitor_events`. Pemeriksaan gateway, internet, dan IP publik kantor disimpan sebagai snapshot di tabel `server_checks`; hasil pemeriksaan di-cache selama 60 detik. Hostname reverse DNS disimpan di database, tidak ditampilkan ke pengunjung. Status online/offline di halaman berubah langsung; event offline tidak dapat mencapai server saat koneksi benar-benar terputus.
+
+Selain itu browser juga mengirim dan halaman menampilkan:
+
+| Kelompok | Kolom `visitor_events` |
+| --- | --- |
+| Perangkat & browser | `screen_width`, `screen_height`, `pixel_ratio`, `cpu_cores`, `device_memory_gb` (Chromium saja), `language`, `time_zone`, `battery_level_pct`, `battery_charging` (Chrome/Edge saja) |
+| Jam perangkat | `client_clock_skew_ms` = jam server − jam perangkat, dihitung server; di halaman ditandai merah jika selisih > 60 detik |
+| Performa & jaringan | `nav_dns_ms`, `nav_tcp_ms`, `nav_tls_ms`, `nav_ttfb_ms`, `nav_load_ms` (Navigation Timing), `download_mbps`, `download_bytes`, `webrtc_candidates` |
+| Konteks | `screen_orientation`, `secure_context`, `supports_websocket`, `supports_service_worker` |
+
+Event tambahan: `download-test`, `orientation-change`, `battery-change`. Kolom baru ditambahkan otomatis ke database lama saat server dijalankan. Saat perangkat offline, halaman langsung menampilkan banner peringatan. Kandidat WebRTC di browser modern biasanya berupa alamat `*.local` (mDNS), bukan IP asli.
 
 File database default dibuat di `data/visitors.sqlite` dan tidak dimasukkan ke Git. Contoh untuk memeriksa tabel (memerlukan program SQLite CLI):
 
